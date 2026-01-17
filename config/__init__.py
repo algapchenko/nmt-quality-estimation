@@ -1,0 +1,3 @@
+# Configuration module
+from .fr_en import FR_EN_CONFIG
+from .zh_en import ZH_EN_CONFIG
