@@ -136,7 +136,7 @@ def main():
 
     # Configure Gemini
     genai.configure(api_key=args.api_key)
-    model = genai.GenerativeModel('gemini-1.5-flash')
+    model = genai.GenerativeModel('gemini-2.5-flash')
 
     # Load data
     translations = load_translations(args.input)
