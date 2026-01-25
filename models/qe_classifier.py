@@ -189,7 +189,7 @@ class QEModel(nn.Module):
         if self.use_entropy:
             # Extract entropy features
             entropy_features = self.entropy_extractor.extract(
-                self.dual_model.forward_model, src_tokens, tgt_tokens
+                self.dual_model.zh2en, src_tokens, tgt_tokens
             )
             # Combine
             features = torch.cat([attn_features, entropy_features], dim=-1)

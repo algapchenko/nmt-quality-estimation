@@ -168,7 +168,7 @@ def extract_features(
             # Extract entropy if requested
             if use_entropy:
                 entropy = compute_output_entropy(
-                    dual_model.forward_model, src_tensor, tgt_tensor
+                    dual_model.zh2en, src_tensor, tgt_tensor
                 )[0]  # [tgt_len]
 
                 # Combine features
