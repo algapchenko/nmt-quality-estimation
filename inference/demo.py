@@ -120,16 +120,16 @@ class QEDemo:
         print("Loading tokenizers...")
         self.src_tokenizer, self.tgt_tokenizer = load_tokenizers(self.config, lang_pair)
 
-        # Get vocab sizes
-        if hasattr(self.src_tokenizer, 'vocab_size'):
-            src_vocab = self.src_tokenizer.vocab_size
-        else:
+        # Get vocab sizes (n_words for WordTokenizer, vocab_size for SentencePiece)
+        if hasattr(self.src_tokenizer, 'n_words'):
             src_vocab = self.src_tokenizer.n_words
-
-        if hasattr(self.tgt_tokenizer, 'vocab_size'):
-            tgt_vocab = self.tgt_tokenizer.vocab_size
         else:
+            src_vocab = self.src_tokenizer.vocab_size
+
+        if hasattr(self.tgt_tokenizer, 'n_words'):
             tgt_vocab = self.tgt_tokenizer.n_words
+        else:
+            tgt_vocab = self.tgt_tokenizer.vocab_size
 
         # Load model
         model_path = model_path or self.config['QE_MODEL_PATH']
@@ -151,16 +151,18 @@ class QEDemo:
         input_dim = self.config['ATTN_FEATURES'] + 1  # +1 for entropy
         self.classifier = QEClassifier(input_dim=input_dim).to(self.device)
 
-        # Load weights
+        # Load weights - the model now uses zh2en/en2zh naming which matches the checkpoint
         state_dict = torch.load(model_path, map_location=self.device)
 
         # Separate NMT and classifier weights
-        nmt_state = {k: v for k, v in state_dict.items() if not k.startswith('classifier.')}
-        cls_state = {k.replace('classifier.', ''): v for k, v in state_dict.items() if k.startswith('classifier.')}
+        nmt_state = {k: v for k, v in state_dict.items()
+                     if not k.startswith('qe_classifier.')}
+        cls_state = {k.replace('qe_classifier.', ''): v for k, v in state_dict.items()
+                     if k.startswith('qe_classifier.')}
 
         self.dual_model.load_state_dict(nmt_state, strict=False)
         if cls_state:
-            self.classifier.load_state_dict(cls_state)
+            self.classifier.load_state_dict(cls_state, strict=False)
 
         self.dual_model.eval()
         self.classifier.eval()
@@ -230,7 +232,7 @@ class QEDemo:
 
             # Get entropy
             entropy = compute_output_entropy(
-                self.dual_model.forward_model, src_tensor, tgt_tensor
+                self.dual_model.zh2en, src_tensor, tgt_tensor
             )[0]
 
             # Combine features

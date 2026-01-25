@@ -105,7 +105,7 @@ class WordTokenizer:
             data = pickle.load(f)
         self.word2idx = data['word2idx']
         self.idx2word = data['idx2word']
-        self.n_words = data['n_words']
+        self.n_words = data.get('n_words', len(self.word2idx))
 
 
 class SentencePieceTokenizer:

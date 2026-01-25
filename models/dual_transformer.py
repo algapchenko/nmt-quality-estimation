@@ -21,8 +21,11 @@ class DualTransformerNMT(nn.Module):
     Bidirectional Neural Machine Translation model.
 
     Contains two TransformerNMT models:
-    - forward_model: Translates src → tgt (e.g., Chinese → English)
-    - backward_model: Translates tgt → src (e.g., English → Chinese)
+    - zh2en: Translates src → tgt (e.g., Chinese → English)
+    - en2zh: Translates tgt → src (e.g., English → Chinese)
+
+    Note: The model uses zh2en/en2zh naming to match the checkpoint format.
+    For other language pairs (e.g., FR-EN), these still work as forward/backward.
 
     This bidirectional setup enables:
     1. Round-trip translation consistency checking
@@ -45,11 +48,11 @@ class DualTransformerNMT(nn.Module):
         self,
         src_vocab_size: int,
         tgt_vocab_size: int,
-        d_model: int = 256,
-        n_heads: int = 8,
-        n_layers: int = 2,
-        d_ff: int = 1024,
-        max_length: int = 50,
+        d_model: int = 192,
+        n_heads: int = 6,
+        n_layers: int = 3,
+        d_ff: int = 512,
+        max_length: int = 48,
         dropout: float = 0.1,
         pad_token: int = 0
     ):
@@ -59,8 +62,8 @@ class DualTransformerNMT(nn.Module):
         self.max_length = max_length
         self.pad_token = pad_token
 
-        # Forward model: src → tgt
-        self.forward_model = TransformerNMT(
+        # Forward model: src → tgt (zh2en for Chinese-English)
+        self.zh2en = TransformerNMT(
             src_vocab_size=src_vocab_size,
             tgt_vocab_size=tgt_vocab_size,
             d_model=d_model,
@@ -72,8 +75,8 @@ class DualTransformerNMT(nn.Module):
             pad_token=pad_token
         )
 
-        # Backward model: tgt → src
-        self.backward_model = TransformerNMT(
+        # Backward model: tgt → src (en2zh for Chinese-English)
+        self.en2zh = TransformerNMT(
             src_vocab_size=tgt_vocab_size,
             tgt_vocab_size=src_vocab_size,
             d_model=d_model,
@@ -105,8 +108,8 @@ class DualTransformerNMT(nn.Module):
             fwd_attention: Forward cross-attention (if requested)
             bwd_attention: Backward cross-attention (if requested)
         """
-        fwd_output = self.forward_model(src, tgt, return_cross_attention)
-        bwd_output = self.backward_model(tgt, src, return_cross_attention)
+        fwd_output = self.zh2en(src, tgt, return_cross_attention)
+        bwd_output = self.en2zh(tgt, src, return_cross_attention)
 
         if return_cross_attention:
             fwd_logits, fwd_attention = fwd_output
@@ -151,7 +154,7 @@ class DualTransformerNMT(nn.Module):
         max_length: int = None
     ) -> torch.Tensor:
         """Translate src → tgt using greedy decoding."""
-        return self.forward_model.translate(src, sos_token, eos_token, max_length)
+        return self.zh2en.translate(src, sos_token, eos_token, max_length)
 
     @torch.no_grad()
     def translate_backward(
@@ -162,7 +165,7 @@ class DualTransformerNMT(nn.Module):
         max_length: int = None
     ) -> torch.Tensor:
         """Translate tgt → src using greedy decoding."""
-        return self.backward_model.translate(tgt, sos_token, eos_token, max_length)
+        return self.en2zh.translate(tgt, sos_token, eos_token, max_length)
 
     def freeze_translation_models(self):
         """
@@ -171,14 +174,14 @@ class DualTransformerNMT(nn.Module):
         Called when training only the QE classifier on top of
         pretrained translation models.
         """
-        for param in self.forward_model.parameters():
+        for param in self.zh2en.parameters():
             param.requires_grad = False
-        for param in self.backward_model.parameters():
+        for param in self.en2zh.parameters():
             param.requires_grad = False
 
     def unfreeze_translation_models(self):
         """Unfreeze translation model parameters."""
-        for param in self.forward_model.parameters():
+        for param in self.zh2en.parameters():
             param.requires_grad = True
-        for param in self.backward_model.parameters():
+        for param in self.en2zh.parameters():
             param.requires_grad = True

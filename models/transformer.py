@@ -1,11 +1,12 @@
 """
 Transformer model for Neural Machine Translation.
 
-This implementation follows the original "Attention Is All You Need" architecture
-with some modifications for simplicity and interpretability:
+This implementation matches the architecture used for training the ZH-EN
+quality estimation model. Key features:
 - Pre-norm architecture (LayerNorm before attention/FFN)
-- GELU activation instead of ReLU
-- Configurable cross-attention that can return attention weights
+- GELU activation
+- Separate cross-attention modules (not integrated into decoder blocks)
+- Sequential FFN module
 
 The model is designed to be small enough to train on consumer hardware
 while still demonstrating the key concepts of attention-based translation.
@@ -22,45 +23,35 @@ class PositionalEncoding(nn.Module):
     Sinusoidal positional encoding.
 
     Adds position information to token embeddings using sine and cosine
-    functions of different frequencies, allowing the model to learn
-    relative positions without explicit position embeddings.
+    functions of different frequencies.
     """
 
-    def __init__(self, d_model: int, max_len: int = 512, dropout: float = 0.1):
+    def __init__(self, d_model: int, dropout: float = 0.1, max_len: int = 512):
         super().__init__()
         self.dropout = nn.Dropout(p=dropout)
-
-        # Create positional encoding matrix
         pe = torch.zeros(max_len, d_model)
         position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
         div_term = torch.exp(
             torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model)
         )
-
         pe[:, 0::2] = torch.sin(position * div_term)
         pe[:, 1::2] = torch.cos(position * div_term)
-        pe = pe.unsqueeze(0)  # [1, max_len, d_model]
-
+        pe = pe.unsqueeze(0)
         self.register_buffer('pe', pe)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Add positional encoding to input embeddings."""
-        x = x + self.pe[:, :x.size(1), :]
-        return self.dropout(x)
+        return self.dropout(x + self.pe[:, :x.size(1), :])
 
 
 class MultiHeadAttention(nn.Module):
     """
     Multi-head attention mechanism.
 
-    Computes scaled dot-product attention across multiple heads,
-    allowing the model to jointly attend to information from
-    different representation subspaces.
+    Computes scaled dot-product attention across multiple heads.
 
     Args:
         d_model: Model dimension
         n_heads: Number of attention heads
-        dropout: Dropout probability
         return_attention: Whether to return attention weights
     """
 
@@ -68,24 +59,19 @@ class MultiHeadAttention(nn.Module):
         self,
         d_model: int,
         n_heads: int,
-        dropout: float = 0.1,
         return_attention: bool = False
     ):
         super().__init__()
-        assert d_model % n_heads == 0, "d_model must be divisible by n_heads"
-
         self.d_model = d_model
         self.n_heads = n_heads
         self.d_k = d_model // n_heads
+        self.d_proj = self.d_k * self.n_heads
         self.return_attention = return_attention
 
-        # Linear projections for Q, K, V
-        self.W_q = nn.Linear(d_model, d_model)
-        self.W_k = nn.Linear(d_model, d_model)
-        self.W_v = nn.Linear(d_model, d_model)
-        self.W_o = nn.Linear(d_model, d_model)
-
-        self.dropout = nn.Dropout(dropout)
+        self.W_q = nn.Linear(d_model, self.d_proj)
+        self.W_k = nn.Linear(d_model, self.d_proj)
+        self.W_v = nn.Linear(d_model, self.d_proj)
+        self.W_o = nn.Linear(self.d_proj, d_model)
 
     def forward(
         self,
@@ -107,90 +93,37 @@ class MultiHeadAttention(nn.Module):
             output: [batch, seq_q, d_model]
             attention_weights: [batch, seq_q, seq_k] (if return_attention=True)
         """
-        batch_size = query.size(0)
-        seq_q = query.size(1)
-        seq_k = key.size(1)
+        B, S_q, _ = query.size()
+        S_k = key.size(1)
 
-        # Linear projections and reshape for multi-head
-        Q = self.W_q(query).view(batch_size, seq_q, self.n_heads, self.d_k).transpose(1, 2)
-        K = self.W_k(key).view(batch_size, seq_k, self.n_heads, self.d_k).transpose(1, 2)
-        V = self.W_v(value).view(batch_size, seq_k, self.n_heads, self.d_k).transpose(1, 2)
+        Q = self.W_q(query).view(B, S_q, self.n_heads, self.d_k).transpose(1, 2)
+        K = self.W_k(key).view(B, S_k, self.n_heads, self.d_k).transpose(1, 2)
+        V = self.W_v(value).view(B, S_k, self.n_heads, self.d_k).transpose(1, 2)
 
-        # Scaled dot-product attention
         scores = torch.matmul(Q, K.transpose(-2, -1)) / math.sqrt(self.d_k)
 
         if mask is not None:
             scores = scores.masked_fill(mask == 0, -1e9)
 
-        attention_weights = F.softmax(scores, dim=-1)
-        attention_weights = self.dropout(attention_weights)
-
-        # Apply attention to values
-        context = torch.matmul(attention_weights, V)
-
-        # Reshape and project output
-        context = context.transpose(1, 2).contiguous().view(batch_size, seq_q, self.d_model)
+        attn_weights = F.softmax(scores, dim=-1)
+        context = torch.matmul(attn_weights, V)
+        context = context.transpose(1, 2).contiguous().view(B, S_q, self.d_proj)
         output = self.W_o(context)
 
         if self.return_attention:
             # Average attention weights across heads
-            avg_attention = attention_weights.mean(dim=1)
-            return output, avg_attention
+            return output, attn_weights.mean(dim=1)
 
         return output
 
 
-class FeedForward(nn.Module):
+class TransformerBlock(nn.Module):
     """
-    Position-wise feed-forward network.
+    Transformer encoder/decoder block with self-attention and FFN.
 
-    Two linear transformations with GELU activation in between.
-    """
-
-    def __init__(self, d_model: int, d_ff: int, dropout: float = 0.1):
-        super().__init__()
-        self.linear1 = nn.Linear(d_model, d_ff)
-        self.linear2 = nn.Linear(d_ff, d_model)
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.linear2(self.dropout(F.gelu(self.linear1(x))))
-
-
-class EncoderLayer(nn.Module):
-    """
-    Single encoder layer with self-attention and feed-forward.
-
-    Uses pre-norm architecture: LayerNorm is applied before
-    each sub-layer rather than after.
-    """
-
-    def __init__(self, d_model: int, n_heads: int, d_ff: int, dropout: float = 0.1):
-        super().__init__()
-        self.self_attention = MultiHeadAttention(d_model, n_heads, dropout)
-        self.feed_forward = FeedForward(d_model, d_ff, dropout)
-        self.norm1 = nn.LayerNorm(d_model)
-        self.norm2 = nn.LayerNorm(d_model)
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(self, x: torch.Tensor, mask: torch.Tensor = None) -> torch.Tensor:
-        # Self-attention with residual
-        norm_x = self.norm1(x)
-        x = x + self.dropout(self.self_attention(norm_x, norm_x, norm_x, mask))
-
-        # Feed-forward with residual
-        norm_x = self.norm2(x)
-        x = x + self.dropout(self.feed_forward(norm_x))
-
-        return x
-
-
-class DecoderLayer(nn.Module):
-    """
-    Single decoder layer with self-attention, cross-attention, and feed-forward.
-
-    The cross-attention mechanism attends to encoder outputs, allowing
-    the decoder to focus on relevant parts of the source sentence.
+    Uses pre-norm architecture: LayerNorm before each sub-layer.
+    This block is used for both encoder and decoder self-attention.
+    Cross-attention is handled separately in the TransformerModel.
     """
 
     def __init__(
@@ -198,75 +131,52 @@ class DecoderLayer(nn.Module):
         d_model: int,
         n_heads: int,
         d_ff: int,
-        dropout: float = 0.1,
-        return_cross_attention: bool = False
+        dropout: float = 0.1
     ):
         super().__init__()
-        self.self_attention = MultiHeadAttention(d_model, n_heads, dropout)
-        self.cross_attention = MultiHeadAttention(
-            d_model, n_heads, dropout, return_attention=return_cross_attention
-        )
-        self.feed_forward = FeedForward(d_model, d_ff, dropout)
-
+        self.attention = MultiHeadAttention(d_model, n_heads)
         self.norm1 = nn.LayerNorm(d_model)
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, d_ff),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_ff, d_model)
+        )
         self.norm2 = nn.LayerNorm(d_model)
-        self.norm3 = nn.LayerNorm(d_model)
         self.dropout = nn.Dropout(dropout)
 
-        self.return_cross_attention = return_cross_attention
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        encoder_output: torch.Tensor,
-        src_mask: torch.Tensor = None,
-        tgt_mask: torch.Tensor = None
-    ):
-        # Self-attention with residual
+    def forward(self, x: torch.Tensor, mask: torch.Tensor = None) -> torch.Tensor:
+        # Pre-norm self-attention with residual
         norm_x = self.norm1(x)
-        x = x + self.dropout(self.self_attention(norm_x, norm_x, norm_x, tgt_mask))
+        attn_out = self.attention(norm_x, norm_x, norm_x, mask)
+        x = x + self.dropout(attn_out)
 
-        # Cross-attention with residual
+        # Pre-norm FFN with residual
         norm_x = self.norm2(x)
-        if self.return_cross_attention:
-            cross_out, attention = self.cross_attention(
-                norm_x, encoder_output, encoder_output, src_mask
-            )
-            x = x + self.dropout(cross_out)
-        else:
-            x = x + self.dropout(
-                self.cross_attention(norm_x, encoder_output, encoder_output, src_mask)
-            )
-
-        # Feed-forward with residual
-        norm_x = self.norm3(x)
-        x = x + self.dropout(self.feed_forward(norm_x))
-
-        if self.return_cross_attention:
-            return x, attention
-        return x
+        ffn_out = self.ffn(norm_x)
+        return x + self.dropout(ffn_out)
 
 
 class TransformerNMT(nn.Module):
     """
     Transformer model for Neural Machine Translation.
 
-    This model translates from source language to target language
-    using the encoder-decoder architecture with attention.
+    This architecture uses:
+    - Separate encoder blocks (self-attention only)
+    - Separate decoder blocks (self-attention only)
+    - Separate cross-attention modules between decoder and encoder
 
-    Key features:
-    - Configurable architecture (layers, heads, dimensions)
-    - Optional cross-attention weight extraction for QE
-    - Greedy decoding for inference
+    This separation allows for easy extraction of cross-attention weights
+    for Quality Estimation.
 
     Args:
         src_vocab_size: Source vocabulary size
         tgt_vocab_size: Target vocabulary size
-        d_model: Model dimension (default: 256)
-        n_heads: Number of attention heads (default: 8)
-        n_layers: Number of encoder/decoder layers (default: 2)
-        d_ff: Feed-forward dimension (default: 1024)
-        max_length: Maximum sequence length (default: 50)
+        d_model: Model dimension (default: 192 for ZH-EN)
+        n_heads: Number of attention heads (default: 6 for ZH-EN)
+        n_layers: Number of encoder/decoder layers (default: 3 for ZH-EN)
+        d_ff: Feed-forward dimension (default: 512 for ZH-EN)
+        max_length: Maximum sequence length (default: 48 for ZH-EN)
         dropout: Dropout probability (default: 0.1)
         pad_token: Padding token ID (default: 0)
     """
@@ -275,11 +185,11 @@ class TransformerNMT(nn.Module):
         self,
         src_vocab_size: int,
         tgt_vocab_size: int,
-        d_model: int = 256,
-        n_heads: int = 8,
-        n_layers: int = 2,
-        d_ff: int = 1024,
-        max_length: int = 50,
+        d_model: int = 192,
+        n_heads: int = 6,
+        n_layers: int = 3,
+        d_ff: int = 512,
+        max_length: int = 48,
         dropout: float = 0.1,
         pad_token: int = 0
     ):
@@ -292,32 +202,36 @@ class TransformerNMT(nn.Module):
         # Embeddings
         self.src_embedding = nn.Embedding(src_vocab_size, d_model, padding_idx=pad_token)
         self.tgt_embedding = nn.Embedding(tgt_vocab_size, d_model, padding_idx=pad_token)
-        self.pos_encoding = PositionalEncoding(d_model, max_length, dropout)
+        self.pos_encoder = PositionalEncoding(d_model, dropout, max_length)
 
-        # Encoder layers
-        self.encoder_layers = nn.ModuleList([
-            EncoderLayer(d_model, n_heads, d_ff, dropout)
+        # Encoder blocks (self-attention only)
+        self.encoder = nn.ModuleList([
+            TransformerBlock(d_model, n_heads, d_ff, dropout)
             for _ in range(n_layers)
         ])
 
-        # Decoder layers (with cross-attention extraction capability)
-        self.decoder_layers = nn.ModuleList([
-            DecoderLayer(d_model, n_heads, d_ff, dropout, return_cross_attention=True)
+        # Decoder blocks (self-attention only)
+        self.decoder = nn.ModuleList([
+            TransformerBlock(d_model, n_heads, d_ff, dropout)
+            for _ in range(n_layers)
+        ])
+
+        # Separate cross-attention modules
+        self.cross_attention = nn.ModuleList([
+            MultiHeadAttention(d_model, n_heads, return_attention=True)
+            for _ in range(n_layers)
+        ])
+
+        # Cross-attention layer norms
+        self.cross_norm = nn.ModuleList([
+            nn.LayerNorm(d_model)
             for _ in range(n_layers)
         ])
 
         # Output projection
         self.final_norm = nn.LayerNorm(d_model)
         self.output_projection = nn.Linear(d_model, tgt_vocab_size)
-
-        # Initialize weights
-        self._init_weights()
-
-    def _init_weights(self):
-        """Initialize weights with Xavier uniform."""
-        for p in self.parameters():
-            if p.dim() > 1:
-                nn.init.xavier_uniform_(p)
+        self.dropout = nn.Dropout(dropout)
 
     def create_padding_mask(self, x: torch.Tensor) -> torch.Tensor:
         """Create mask for padding tokens."""
@@ -325,8 +239,7 @@ class TransformerNMT(nn.Module):
 
     def create_causal_mask(self, size: int, device: torch.device) -> torch.Tensor:
         """Create causal mask for autoregressive decoding."""
-        mask = torch.tril(torch.ones(size, size, device=device))
-        return mask.unsqueeze(0).unsqueeze(0)
+        return torch.tril(torch.ones(size, size, device=device)).unsqueeze(0).unsqueeze(0)
 
     def encode(self, src: torch.Tensor, src_mask: torch.Tensor = None) -> torch.Tensor:
         """
@@ -340,9 +253,9 @@ class TransformerNMT(nn.Module):
             Encoder output [batch, src_len, d_model]
         """
         x = self.src_embedding(src) * math.sqrt(self.d_model)
-        x = self.pos_encoding(x)
+        x = self.pos_encoder(x)
 
-        for layer in self.encoder_layers:
+        for layer in self.encoder:
             x = layer(x, src_mask)
 
         return x
@@ -350,7 +263,7 @@ class TransformerNMT(nn.Module):
     def decode(
         self,
         tgt: torch.Tensor,
-        encoder_output: torch.Tensor,
+        memory: torch.Tensor,
         src_mask: torch.Tensor = None,
         tgt_mask: torch.Tensor = None,
         return_cross_attention: bool = False
@@ -360,33 +273,41 @@ class TransformerNMT(nn.Module):
 
         Args:
             tgt: Target token IDs [batch, tgt_len]
-            encoder_output: Encoder output [batch, src_len, d_model]
+            memory: Encoder output [batch, src_len, d_model]
             src_mask: Source padding mask
             tgt_mask: Target causal + padding mask
             return_cross_attention: Whether to return attention weights
 
         Returns:
-            logits: Output logits [batch, tgt_len, vocab_size]
+            output: Output logits [batch, tgt_len, vocab_size]
             attention: Cross-attention weights (if requested)
         """
         x = self.tgt_embedding(tgt) * math.sqrt(self.d_model)
-        x = self.pos_encoding(x)
+        x = self.pos_encoder(x)
 
         cross_attentions = []
-        for layer in self.decoder_layers:
-            x, attention = layer(x, encoder_output, src_mask, tgt_mask)
+
+        for i in range(len(self.decoder)):
+            # Self-attention in decoder block
+            x = self.decoder[i](x, tgt_mask)
+
+            # Cross-attention with encoder output
+            norm_x = self.cross_norm[i](x)
+            cross_out, attn = self.cross_attention[i](norm_x, memory, memory, src_mask)
+            x = x + self.dropout(cross_out)
+
             if return_cross_attention:
-                cross_attentions.append(attention)
+                cross_attentions.append(attn)
 
         x = self.final_norm(x)
-        logits = self.output_projection(x)
+        output = self.output_projection(x)
 
         if return_cross_attention:
             # Average attention across layers
             avg_attention = torch.stack(cross_attentions).mean(dim=0)
-            return logits, avg_attention
+            return output, avg_attention
 
-        return logits
+        return output
 
     def forward(
         self,
@@ -406,20 +327,16 @@ class TransformerNMT(nn.Module):
             logits: Output logits [batch, tgt_len-1, vocab_size]
             attention: Cross-attention weights (if requested)
         """
-        # Create masks
         src_mask = self.create_padding_mask(src)
 
-        # Teacher forcing: use tgt[:-1] as input, predict tgt[1:]
+        # Teacher forcing: use tgt[:-1] as input
         tgt_input = tgt[:, :-1]
-        tgt_padding_mask = self.create_padding_mask(tgt_input)
-        tgt_causal_mask = self.create_causal_mask(tgt_input.size(1), tgt.device)
-        tgt_mask = tgt_padding_mask * tgt_causal_mask
-
-        # Encode and decode
-        encoder_output = self.encode(src, src_mask)
-        return self.decode(
-            tgt_input, encoder_output, src_mask, tgt_mask, return_cross_attention
+        tgt_mask = self.create_padding_mask(tgt_input) * self.create_causal_mask(
+            tgt_input.size(1), tgt.device
         )
+
+        encoder_states = self.encode(src, src_mask)
+        return self.decode(tgt_input, encoder_states, src_mask, tgt_mask, return_cross_attention)
 
     @torch.no_grad()
     def translate(
