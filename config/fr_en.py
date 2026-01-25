@@ -6,6 +6,11 @@ training on consumer hardware while still achieving reasonable
 translation quality for QE demonstration purposes.
 """
 
+import os
+
+_CONFIG_DIR = os.path.dirname(os.path.abspath(__file__))
+_PROJECT_ROOT = os.path.dirname(_CONFIG_DIR)
+
 FR_EN_CONFIG = {
     # Special tokens
     "PAD_TOKEN": 0,
@@ -34,9 +39,9 @@ FR_EN_CONFIG = {
     "NMT_EPOCHS": 20,
     "QE_EPOCHS": 15,
 
-    # Paths
-    "VOCAB_PATH": "data/fr_en/vocab.pkl",
-    "NMT_MODEL_PATH": "checkpoints/fr_en/nmt_model.pth",
-    "QE_MODEL_PATH": "checkpoints/fr_en/qe_model.pth",
-    "ANNOTATIONS_PATH": "data/fr_en/qe_annotations.json",
+    # Paths (absolute)
+    "VOCAB_PATH": os.path.join(_PROJECT_ROOT, "data/fr_en/vocab.pkl"),
+    "NMT_MODEL_PATH": os.path.join(_PROJECT_ROOT, "checkpoints/fr_en/nmt_model.pth"),
+    "QE_MODEL_PATH": os.path.join(_PROJECT_ROOT, "checkpoints/fr_en/qe_model.pth"),
+    "ANNOTATIONS_PATH": os.path.join(_PROJECT_ROOT, "data/fr_en/qe_annotations.json"),
 }

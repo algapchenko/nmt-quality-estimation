@@ -10,6 +10,11 @@ This configuration uses a slightly deeper model with longer
 sequence length to handle these challenges.
 """
 
+import os
+
+_CONFIG_DIR = os.path.dirname(os.path.abspath(__file__))
+_PROJECT_ROOT = os.path.dirname(_CONFIG_DIR)
+
 ZH_EN_CONFIG = {
     # Special tokens
     "PAD_TOKEN": 0,
@@ -42,10 +47,10 @@ ZH_EN_CONFIG = {
     "ZH_SP_VOCAB_SIZE": 16000,   # SentencePiece for Chinese
     "EN_MIN_FREQ": 4,           # Word-level for English
 
-    # Paths
-    "ZH_SP_MODEL": "data/zh_en/sp_zh.model",
-    "EN_VOCAB_PATH": "data/zh_en/en_vocab.pkl",
-    "NMT_MODEL_PATH": "checkpoints/zh_en/nmt_model.pth",
-    "QE_MODEL_PATH": "checkpoints/zh_en/qe_model.pth",
-    "ANNOTATIONS_PATH": "data/zh_en/qe_annotations.json",
+    # Paths (absolute)
+    "ZH_SP_MODEL": os.path.join(_PROJECT_ROOT, "data/zh_en/sp_zh.model"),
+    "EN_VOCAB_PATH": os.path.join(_PROJECT_ROOT, "data/zh_en/en_vocab.pkl"),
+    "NMT_MODEL_PATH": os.path.join(_PROJECT_ROOT, "checkpoints/zh_en/nmt_model.pth"),
+    "QE_MODEL_PATH": os.path.join(_PROJECT_ROOT, "checkpoints/zh_en/qe_model.pth"),
+    "ANNOTATIONS_PATH": os.path.join(_PROJECT_ROOT, "data/zh_en/qe_annotations.json"),
 }

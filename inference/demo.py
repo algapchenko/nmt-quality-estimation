@@ -25,7 +25,57 @@ from models import DualTransformerNMT
 from models.qe_classifier import QEClassifier
 from features.attention import AttentionFeatureExtractor
 from features.entropy import compute_output_entropy
-from config import FR_EN_CONFIG, ZH_EN_CONFIG
+from config import FR_EN_CONFIG, ZH_EN_CONFIG, PROJECT_ROOT
+
+
+# HuggingFace model repository
+HF_REPO = "alex-gapch/nmt-qe-models"
+
+# Files to download for each language pair
+HF_FILES = {
+    'zh-en': {
+        'data/zh_en/sp_zh.model': 'zh_en/sp_zh.model',
+        'data/zh_en/en_vocab.pkl': 'zh_en/en_vocab.pkl',
+        'checkpoints/zh_en/qe_model.pth': 'zh_en/qe_model.pth',
+    },
+    'fr-en': {
+        'data/fr_en/vocab.pkl': 'fr_en/vocab.pkl',
+        'checkpoints/fr_en/qe_model.pth': 'fr_en/qe_model.pth',
+    }
+}
+
+
+def download_models(lang_pair: str):
+    """Download models from HuggingFace if not present locally."""
+    try:
+        from huggingface_hub import hf_hub_download
+    except ImportError:
+        print("Installing huggingface_hub...")
+        import subprocess
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "huggingface_hub", "-q"])
+        from huggingface_hub import hf_hub_download
+
+    files = HF_FILES.get(lang_pair, {})
+
+    for local_path, hf_path in files.items():
+        full_local_path = os.path.join(PROJECT_ROOT, local_path)
+
+        if os.path.exists(full_local_path):
+            continue
+
+        print(f"Downloading {hf_path}...")
+        os.makedirs(os.path.dirname(full_local_path), exist_ok=True)
+
+        downloaded = hf_hub_download(
+            repo_id=HF_REPO,
+            filename=hf_path,
+            local_dir=os.path.join(PROJECT_ROOT, '.hf_cache'),
+        )
+
+        # Copy to expected location
+        import shutil
+        shutil.copy(downloaded, full_local_path)
+        print(f"  -> {local_path}")
 
 
 # ANSI colors for terminal output
@@ -107,6 +157,9 @@ class QEDemo:
         self.lang_pair = lang_pair
         self.config = get_config(lang_pair)
         self.threshold = threshold
+
+        # Download models from HuggingFace if needed
+        download_models(lang_pair)
 
         # Device
         if device:
