@@ -324,26 +324,22 @@ class AttentionFeatureExtractor:
         return sink_features
 
     def _compute_entropy(self, distribution: torch.Tensor, eps: float) -> torch.Tensor:
-        """Compute normalized entropy of attention distribution."""
-        # Normalize
+        """Compute raw (non-normalized) entropy of attention distribution.
+
+        Note: Returns raw entropy H = -sum(p * log(p)), NOT normalized by max entropy.
+        This matches the original training implementation.
+        """
         dist_sum = distribution.sum()
         if dist_sum < eps:
             return torch.tensor(0.0, device=distribution.device)
 
-        normalized = distribution / dist_sum
-        normalized = normalized.clamp(min=eps)
+        # Clamp for numerical stability
+        dist_safe = distribution.clamp(min=eps)
 
-        # Entropy
-        entropy = -(normalized * normalized.log()).sum()
+        # Raw entropy (not normalized)
+        entropy = -(distribution * torch.log(dist_safe)).sum()
 
-        # Normalize by max entropy
-        n_nonzero = (distribution > eps).sum().float()
-        max_entropy = torch.log(n_nonzero + eps)
-
-        if max_entropy > eps:
-            return entropy / max_entropy
-
-        return torch.tensor(0.0, device=distribution.device)
+        return entropy
 
     def _add_context_window(self, features: torch.Tensor) -> torch.Tensor:
         """

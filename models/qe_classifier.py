@@ -19,42 +19,42 @@ class QEClassifier(nn.Module):
     """
     Token-level Quality Estimation classifier.
 
-    Takes extracted features (attention + optional entropy) and predicts
-    the probability that each token is a translation error (BAD).
+    Takes extracted attention features and predicts the probability
+    that each token is a translation error (BAD).
 
     Architecture:
-        Input (76 features) → LayerNorm → Linear(128) → GELU → Dropout
-        → Linear(64) → GELU → Dropout → Linear(1) → Sigmoid
+        Input (75 features) → Linear(128) → LayerNorm → ReLU → Dropout
+        → Linear(128) + Residual → Linear(64) → LayerNorm → ReLU → Dropout
+        → Linear(1) → Sigmoid
 
     Args:
-        input_dim: Number of input features (default: 76 = 75 attention + 1 entropy)
+        input_dim: Number of input features (default: 75 attention features)
         hidden_dim: Hidden layer dimension (default: 128)
         dropout: Dropout probability (default: 0.2)
     """
 
     def __init__(
         self,
-        input_dim: int = 76,
+        input_dim: int = 75,
         hidden_dim: int = 128,
         dropout: float = 0.2
     ):
         super().__init__()
 
-        self.input_norm = nn.LayerNorm(input_dim)
+        self.input_projection = nn.Linear(input_dim, hidden_dim)
+        self.dropout = nn.Dropout(dropout)
+        self.hidden1 = nn.Linear(hidden_dim, hidden_dim)
+        self.hidden2 = nn.Linear(hidden_dim, hidden_dim // 2)
+        self.output = nn.Linear(hidden_dim // 2, 1)
+        self.norm1 = nn.LayerNorm(hidden_dim)
+        self.norm2 = nn.LayerNorm(hidden_dim // 2)
 
-        self.layers = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.LayerNorm(hidden_dim),
-
-            nn.Linear(hidden_dim, hidden_dim // 2),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.LayerNorm(hidden_dim // 2),
-
-            nn.Linear(hidden_dim // 2, 1)
-        )
+        # Initialize weights
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.xavier_uniform_(m.weight)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         """
@@ -66,9 +66,23 @@ class QEClassifier(nn.Module):
         Returns:
             logits: [batch, seq_len] raw logits (apply sigmoid for probabilities)
         """
-        x = self.input_norm(features)
-        logits = self.layers(x).squeeze(-1)
-        return logits
+        x = self.input_projection(features)
+        x = self.norm1(x)
+        x = F.relu(x)
+        x = self.dropout(x)
+
+        # Residual connection
+        h1 = self.hidden1(x)
+        h1 = F.relu(h1)
+        h1 = self.dropout(h1)
+        x = x + h1
+
+        x = self.hidden2(x)
+        x = self.norm2(x)
+        x = F.relu(x)
+        x = self.dropout(x)
+
+        return self.output(x).squeeze(-1)
 
     def predict_proba(self, features: torch.Tensor) -> torch.Tensor:
         """

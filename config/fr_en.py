@@ -42,6 +42,6 @@ FR_EN_CONFIG = {
     # Paths (absolute)
     "VOCAB_PATH": os.path.join(_PROJECT_ROOT, "data/fr_en/vocab.pkl"),
     "NMT_MODEL_PATH": os.path.join(_PROJECT_ROOT, "checkpoints/fr_en/nmt_model.pth"),
-    "QE_MODEL_PATH": os.path.join(_PROJECT_ROOT, "checkpoints/fr_en/qe_model.pth"),
+    "QE_MODEL_PATH": os.path.join(_PROJECT_ROOT, "checkpoints/fr_en/qe_model_attn75.pth"),
     "ANNOTATIONS_PATH": os.path.join(_PROJECT_ROOT, "data/fr_en/qe_annotations.json"),
 }

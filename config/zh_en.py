@@ -51,6 +51,6 @@ ZH_EN_CONFIG = {
     "ZH_SP_MODEL": os.path.join(_PROJECT_ROOT, "data/zh_en/sp_zh.model"),
     "EN_VOCAB_PATH": os.path.join(_PROJECT_ROOT, "data/zh_en/en_vocab.pkl"),
     "NMT_MODEL_PATH": os.path.join(_PROJECT_ROOT, "checkpoints/zh_en/nmt_model.pth"),
-    "QE_MODEL_PATH": os.path.join(_PROJECT_ROOT, "checkpoints/zh_en/qe_model.pth"),
+    "QE_MODEL_PATH": os.path.join(_PROJECT_ROOT, "checkpoints/zh_en/qe_model_attn75.pth"),
     "ANNOTATIONS_PATH": os.path.join(_PROJECT_ROOT, "data/zh_en/qe_annotations.json"),
 }

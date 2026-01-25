@@ -15,6 +15,11 @@ import os
 import sys
 import argparse
 import pickle
+import io
+
+# Fix Windows console encoding for non-ASCII characters
+if sys.platform == 'win32':
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
 
 import torch
 
@@ -24,7 +29,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from models import DualTransformerNMT
 from models.qe_classifier import QEClassifier
 from features.attention import AttentionFeatureExtractor
-from features.entropy import compute_output_entropy
 from config import FR_EN_CONFIG, ZH_EN_CONFIG, PROJECT_ROOT
 
 
@@ -36,11 +40,11 @@ HF_FILES = {
     'zh-en': {
         'data/zh_en/sp_zh.model': 'zh_en/sp_zh.model',
         'data/zh_en/en_vocab.pkl': 'zh_en/en_vocab.pkl',
-        'checkpoints/zh_en/qe_model.pth': 'zh_en/qe_model.pth',
+        'checkpoints/zh_en/qe_model_attn75.pth': 'zh_en/qe_model_attn75.pth',
     },
     'fr-en': {
         'data/fr_en/vocab.pkl': 'fr_en/vocab.pkl',
-        'checkpoints/fr_en/qe_model.pth': 'fr_en/qe_model.pth',
+        'checkpoints/fr_en/qe_model_attn75.pth': 'fr_en/qe_model_attn75.pth',
     }
 }
 
@@ -116,13 +120,14 @@ def load_tokenizers(config: dict, lang_pair: str):
             vocab_data = pickle.load(f)
 
         src_tokenizer = WordTokenizer()
-        src_tokenizer.word2idx = vocab_data['src_word2idx']
-        src_tokenizer.idx2word = vocab_data['src_index2word']
+        # Support both naming conventions
+        src_tokenizer.word2idx = vocab_data.get('src_word2idx') or vocab_data.get('src_word2index')
+        src_tokenizer.idx2word = vocab_data.get('src_index2word')
         src_tokenizer.n_words = vocab_data['src_n_words']
 
         tgt_tokenizer = WordTokenizer()
-        tgt_tokenizer.word2idx = vocab_data['tgt_word2idx']
-        tgt_tokenizer.idx2word = vocab_data['tgt_index2word']
+        tgt_tokenizer.word2idx = vocab_data.get('tgt_word2idx') or vocab_data.get('tgt_word2index')
+        tgt_tokenizer.idx2word = vocab_data.get('tgt_index2word')
         tgt_tokenizer.n_words = vocab_data['tgt_n_words']
 
         return src_tokenizer, tgt_tokenizer
@@ -200,17 +205,24 @@ class QEDemo:
             pad_token=self.config['PAD_TOKEN']
         ).to(self.device)
 
-        # Load QE classifier
-        input_dim = self.config['ATTN_FEATURES'] + 1  # +1 for entropy
+        # Load QE classifier (75 attention features only, no entropy)
+        input_dim = self.config['ATTN_FEATURES']
         self.classifier = QEClassifier(input_dim=input_dim).to(self.device)
 
-        # Load weights - the model now uses zh2en/en2zh naming which matches the checkpoint
+        # Load weights
         state_dict = torch.load(model_path, map_location=self.device)
 
+        # Map FR-EN naming (forward_model/backward_model) to code naming (zh2en/en2zh)
+        # This handles both ZH-EN (already correct) and FR-EN (needs mapping)
+        mapped_state = {}
+        for k, v in state_dict.items():
+            new_key = k.replace('forward_model.', 'zh2en.').replace('backward_model.', 'en2zh.')
+            mapped_state[new_key] = v
+
         # Separate NMT and classifier weights
-        nmt_state = {k: v for k, v in state_dict.items()
+        nmt_state = {k: v for k, v in mapped_state.items()
                      if not k.startswith('qe_classifier.')}
-        cls_state = {k.replace('qe_classifier.', ''): v for k, v in state_dict.items()
+        cls_state = {k.replace('qe_classifier.', ''): v for k, v in mapped_state.items()
                      if k.startswith('qe_classifier.')}
 
         self.dual_model.load_state_dict(nmt_state, strict=False)
@@ -278,21 +290,13 @@ class QEDemo:
             # Get attention
             fwd_attn, bwd_attn = self.dual_model.get_cross_attention(src_tensor, tgt_tensor)
 
-            # Extract features
+            # Extract attention features (75 features, no entropy)
             attn_features = self.attention_extractor.extract(
                 fwd_attn, bwd_attn, src_tensor, tgt_tensor
             )[0]
 
-            # Get entropy
-            entropy = compute_output_entropy(
-                self.dual_model.zh2en, src_tensor, tgt_tensor
-            )[0]
-
-            # Combine features
-            features = torch.cat([attn_features, entropy.unsqueeze(-1)], dim=-1)
-
-            # Predict quality
-            probs = self.classifier.predict_proba(features.unsqueeze(0))[0]
+            # Predict quality using attention features only
+            probs = self.classifier.predict_proba(attn_features.unsqueeze(0))[0]
 
             # Decode tokens
             tokens = []
