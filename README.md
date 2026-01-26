@@ -30,7 +30,7 @@ result = demo.translate_with_qe("她喜欢吃苹果")
 
 print(result['translation'])  # "she likes eating apples"
 print(result['tokens'])       # ['she', 'likes', 'eating', 'apples']
-print(result['probs'])        # [0.12, 0.15, 0.18, 0.14]  (P(BAD) per token)
+print(result['probs'])        # (P(BAD) per token)
 print(result['tags'])         # ['OK', 'OK', 'OK', 'OK']
 ```
 
