@@ -81,16 +81,27 @@ Features computed for context window [t-1, t, t+1]: 25 × 3 = **75 dimensions**
 
 ## Results
 
-| Features | ZH→EN AUC | FR→EN AUC |
-|----------|-----------|-----------|
-| Entropy only (1) | 0.72 | **0.81** |
-| Attention only (75) | **0.77** | 0.80 |
-| Combined (76) | **0.80** | **0.86** |
+### ZH-EN (Chinese → English)
 
-**Key findings:**
-- ZH-EN benefits more from attention (alignment errors due to word reordering)
-- FR-EN benefits more from entropy (similar syntax, lexical errors)
-- **Combined features beat both** — real translations have both alignment AND uncertainty errors
+| Model | Features | ROC-AUC | F1 (BAD) | Precision | Recall |
+|-------|----------|---------|----------|-----------|--------|
+| Entropy-only | 1 | 0.716 | 0.493 | 0.415 | 0.607 |
+| **Attention-only** | 75 | **0.772** | **0.543** | 0.456 | 0.671 |
+| Attention + Entropy | 76 | **0.805** | **0.575** | 0.502 | 0.673 |
+
+### FR-EN (French → English)
+
+| Model | Features | ROC-AUC | F1 (BAD) | Precision | Recall |
+|-------|----------|---------|----------|-----------|--------|
+| Attention-only | 75 | 0.803 | 0.462 | 0.391 | 0.563 |
+| **Entropy-only** | 1 | **0.811** | **0.481** | 0.405 | 0.592 |
+| Attention + Entropy | 76 | **0.862** | **0.541** | 0.498 | 0.593 |
+
+### Key Findings
+
+1. **Language pair matters**: ZH-EN benefits more from attention (+7.8% AUC), FR-EN slightly favors entropy
+2. **Complementary signals**: Combined features improve both pairs (+4-7% over best single type)
+3. **Interpretation**: Attention captures alignment errors (word order), entropy captures uncertainty (rare words)
 
 ## Project Structure
 
