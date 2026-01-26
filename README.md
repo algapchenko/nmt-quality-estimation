@@ -1,193 +1,122 @@
-# Bidirectional Attention-Based Quality Estimation for Neural Machine Translation
+# Detecting Translation Hallucinations with Bidirectional Attention
 
-This repository implements a novel approach to **token-level Quality Estimation (QE)** for machine translation using bidirectional cross-attention analysis.
+*Output uncertainty tells you the model is confused. Attention patterns may tell you why.*
 
-## Key Idea
+Neural machine translation still produces hallucinations — especially for low-resource language pairs. The ideal translator should not only translate, but also indicate where it's uncertain at the token level.
 
-Traditional QE methods rely on external quality labels or complex pretrained models. Our approach leverages **internal attention patterns** from a bidirectional translation model to detect translation errors without external resources.
+**The key insight:** By comparing cross-attention patterns from forward (src→tgt) and backward (tgt→src) translation directions, we can detect hallucinations without sampling overhead while getting interpretable, token-level signals.
 
-The key insight: **Attention misalignment between forward (src→tgt) and backward (tgt→src) directions correlates with translation errors.**
-
-![QE Architecture](docs/architecture.png)
-
-## Features
-
-- **Bidirectional attention analysis** - Compare attention patterns from both translation directions
-- **75 attention-based features** including:
-  - Alignment confidence scores
-  - Reciprocal alignment consistency
-  - Attention sink patterns
-  - Attention entropy
-- **Optional entropy features** - Output distribution uncertainty
-- **Token-level predictions** - OK/BAD classification for each word
-- **Support for multiple language pairs** - ZH-EN and FR-EN
-
-## Results
-
-### Ablation Study: Attention vs Entropy Features
-
-We conducted an ablation study to understand the contribution of each feature type:
-
-#### ZH-EN (Chinese → English)
-
-| Model | Features | ROC-AUC | F1 (BAD) | Precision | Recall |
-|-------|----------|---------|----------|-----------|--------|
-| Entropy-only | 1 | 0.7164 | 0.493 | 0.415 | 0.607 |
-| **Attention-only** | 75 | **0.7724** | **0.543** | 0.456 | 0.671 |
-| Attention + Entropy | 76 | **0.8046** | **0.575** | 0.502 | 0.673 |
-
-#### FR-EN (French → English)
-
-| Model | Features | ROC-AUC | F1 (BAD) | Precision | Recall |
-|-------|----------|---------|----------|-----------|--------|
-| Attention-only | 75 | 0.8027 | 0.462 | 0.391 | 0.563 |
-| **Entropy-only** | 1 | **0.8109** | **0.481** | 0.405 | 0.592 |
-| Attention + Entropy | 76 | **0.8624** | **0.541** | 0.498 | 0.593 |
-
-### Key Findings
-
-1. **Language pair matters**:
-   - ZH-EN: Attention features outperform entropy (+7.8% ROC-AUC)
-   - FR-EN: Entropy slightly outperforms attention (-1.0% ROC-AUC)
-
-2. **Complementary signals**: Combining attention + entropy improves results for **both** language pairs (+4-7% over best single feature type)
-
-3. **Interpretation**:
-   - **Attention features** capture alignment errors (word order, untranslated words)
-   - **Entropy features** capture model uncertainty (rare words, ambiguous translations)
-   - Distant language pairs (ZH-EN) benefit more from alignment analysis
-   - Similar language pairs (FR-EN) have cleaner alignments, so entropy helps more
-
-## Installation
-
-```bash
-git clone https://github.com/algapchenko/nmt-quality-estimation.git
-cd nmt-quality-estimation
-pip install -r requirements.txt
-```
+**Key advantage:** If you already have bidirectional translators (common in back-translation pipelines), no backbone retraining is required. The translation models remain frozen — only a lightweight classifier head needs training on extracted attention features.
 
 ## Quick Start
 
-### Using Pretrained Models
+```bash
+git clone https://github.com/algapchenko/nmt-quality-estimation
+cd nmt-quality-estimation
+pip install -r requirements.txt
 
-Download pretrained models from [HuggingFace](https://huggingface.co/alex-gapch/nmt-qe-models):
+# Run interactive demo (downloads models automatically)
+python inference/demo.py --lang zh-en --interactive
+```
 
 ```python
-from huggingface_hub import hf_hub_download
+from inference.demo import QEDemo
 
-# Download ZH-EN model
-model_path = hf_hub_download(
-    repo_id="alex-gapch/nmt-qe-models",
-    filename="zh_en/qe_model.pth"
-)
+# Initialize (downloads models from HuggingFace automatically)
+demo = QEDemo(lang_pair='zh-en')
+
+# Translate with quality estimation
+result = demo.translate_with_qe("她喜欢吃苹果")
+
+print(result['translation'])  # "she likes eating apples"
+print(result['tokens'])       # ['she', 'likes', 'eating', 'apples']
+print(result['probs'])        # [0.12, 0.15, 0.18, 0.14]  (P(BAD) per token)
+print(result['tags'])         # ['OK', 'OK', 'OK', 'OK']
 ```
 
-### Run Demo
+## How Correct and Wrong Look Like
 
-```bash
-# Interactive demo
-python inference/demo.py --lang zh-en --interactive
+### Correct Translation
 
-# Batch demo with examples
-python inference/demo.py --lang zh-en
-```
+> Elle aime manger des pommes → She likes to eat apples
 
-### Example Output
+![Bidirectional attention for correct translation](docs/heatmap_fren_correct_bidirectional.png)
+*Correct translation. The diagonal pattern in Reciprocal Attention (bottom-right) shows clear alignment — "She"↔"Elle", "likes"↔"aime", "apples"↔"pommes". This is what grounded translation looks like.*
 
-```
-[1] Source: 我不明白她昨天为什么没有来参加会议
-    Reference: I do not understand why she did not come to the meeting yesterday
-    MT: i don't understand why she did not attend the meeting yesterday.
-    QE: i don't understand why she did(0.54) not attend(0.54) the meeting yesterday.(0.56)
-    BAD: 3/11
-```
+### Hallucination Example
 
-Tokens with probability > 0.5 are marked as potentially erroneous.
+> La femme dont je t'ai parlé travaille à cette université
+> (The woman I told you about works at this university)
 
-## Training Your Own Model
+The model generated:
+> The woman whose **wife** I told you about that university
 
-### 1. Prepare Data
+Where did "wife" come from? The French "femme" means "woman" — but the model hallucinated "wife".
 
-Parallel corpus format (tab-separated):
-```
-source_sentence\ttarget_sentence
-源句子\tTarget sentence
-```
+![Bidirectional attention showing phantom hallucination](docs/heatmap_fren_18_bidirectional.png)
+*Phantom "wife" hallucination. The diagonal breaks — "wife" has no corresponding source token. The Attention Difference map (bottom-left) shows high divergence. The Reciprocal map (bottom-right) confirms it: strong green for "woman" and "told", near-zero for "wife".*
 
-### 2. Train NMT Model
+### Semantic Inversion (Chinese→English)
 
-```bash
-python training/train_nmt.py \
-    --lang zh-en \
-    --data data/zh_en/train.txt \
-    --epochs 15
-```
+> 这家公司的产品质量越来越**差**客户都很**不满意**
+> (Product quality is getting **worse**, customers are **dissatisfied**)
 
-### 3. Generate QE Annotations
+The model generated:
+> The quality of products is increasingly **satisfied** with the customer.
 
-Use Gemini API to annotate translation quality:
+The word "不满意" means "dissatisfied" — but the model produced the **exact opposite**.
 
-```bash
-python training/annotate_qe.py \
-    --input data/zh_en/translations.json \
-    --output data/zh_en/annotations.json \
-    --api-key YOUR_GEMINI_API_KEY
-```
+![Bidirectional attention for semantic inversion](docs/heatmap_zhen_satisfied_inversion.png)
+*The "satisfied" semantic inversion. The Reciprocal Attention weakens significantly in the second half — exactly where the semantic error occurs.*
 
-### 4. Train QE Classifier
+## Features (75 dimensions)
 
-```bash
-python training/train_qe.py \
-    --lang zh-en \
-    --annotations data/zh_en/annotations.json \
-    --use-entropy
-```
+| Category | Dims | Description |
+|----------|------|-------------|
+| **Alignment** | 12 | Top-3 forward attention + backward scores for aligned sources |
+| **Reciprocity** | 2 | Self-cycle consistency + hard reciprocity indicator |
+| **Sink** | 11 | Attention to special tokens (SOS/EOS/PAD), entropy, concentration |
+
+Features computed for context window [t-1, t, t+1]: 25 × 3 = **75 dimensions**
+
+## Results
+
+| Features | ZH→EN AUC | FR→EN AUC |
+|----------|-----------|-----------|
+| Entropy only (1) | 0.72 | **0.81** |
+| Attention only (75) | **0.77** | 0.80 |
+| Combined (76) | **0.80** | **0.86** |
+
+**Key findings:**
+- ZH-EN benefits more from attention (alignment errors due to word reordering)
+- FR-EN benefits more from entropy (similar syntax, lexical errors)
+- **Combined features beat both** — real translations have both alignment AND uncertainty errors
 
 ## Project Structure
 
 ```
 nmt-quality-estimation/
-├── config/
-│   ├── fr_en.py          # FR-EN configuration
-│   └── zh_en.py          # ZH-EN configuration
+├── config/               # Language pair configurations
 ├── models/
 │   ├── transformer.py    # Transformer architecture
 │   ├── dual_transformer.py  # Bidirectional model
 │   └── qe_classifier.py  # QE classification head
 ├── features/
-│   ├── attention.py      # Attention feature extraction
-│   └── entropy.py        # Output entropy computation
+│   └── attention.py      # Attention feature extraction (75 dims)
 ├── training/
-│   ├── train_nmt.py      # NMT training script
+│   ├── train_nmt.py      # NMT training
 │   ├── annotate_qe.py    # QE annotation with Gemini
 │   └── train_qe.py       # QE classifier training
-├── inference/
-│   └── demo.py           # Interactive demo
-├── data/                 # Data directory (not included)
-└── checkpoints/          # Model checkpoints (not included)
+└── inference/
+    └── demo.py           # Interactive demo
 ```
 
-## Feature Description
+## Resources
 
-### Alignment Features (12 dimensions)
-- **Top-3 forward attention scores**: Confidence of target-to-source alignment
-- **Backward scores for aligned sources**: How well sources align back
-
-### Reciprocity Features (2 dimensions)
-- **Self-cycle consistency**: Soft bidirectional alignment measure
-- **Hard reciprocity**: Binary indicator of mutual best alignment
-
-### Attention Sink Features (11 dimensions)
-- **Sink to special tokens**: Attention to SOS, EOS, PAD (indicates uncertainty)
-- **Attention entropy**: Distribution spread
-- **Concentration ratio**: How focused the attention is
-
-### Context Window
-Features are computed for positions [t-1, t, t+1], giving 25 × 3 = 75 total dimensions.
+- **GitHub**: [github.com/algapchenko/nmt-quality-estimation](https://github.com/algapchenko/nmt-quality-estimation)
+- **Models**: [huggingface.co/alex-gapch/nmt-qe-models](https://huggingface.co/alex-gapch/nmt-qe-models)
 
 ## Citation
-
-If you use this code, please cite:
 
 ```bibtex
 @misc{nmt-qe-attention,
@@ -202,8 +131,3 @@ If you use this code, please cite:
 ## License
 
 MIT License
-
-## Acknowledgments
-
-- Training data from [Tatoeba](https://tatoeba.org/) and [OPUS](https://opus.nlpl.eu/)
-- QE annotations generated using [Google Gemini](https://deepmind.google/technologies/gemini/)
