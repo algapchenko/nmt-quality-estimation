@@ -86,13 +86,18 @@ def load_tokenizers(config: dict, lang_pair: str):
         with open(config['VOCAB_PATH'], 'rb') as f:
             vocab_data = pickle.load(f)
 
+        src_word2idx = vocab_data.get('src_word2idx') or vocab_data.get('src_word2index')
+        tgt_word2idx = vocab_data.get('tgt_word2idx') or vocab_data.get('tgt_word2index')
+        if src_word2idx is None or tgt_word2idx is None:
+            raise KeyError("Unsupported FR-EN vocab format: missing src/tgt word2idx keys")
+
         src_tokenizer = WordTokenizer()
-        src_tokenizer.word2idx = vocab_data['src_word2idx']
+        src_tokenizer.word2idx = src_word2idx
         src_tokenizer.idx2word = vocab_data['src_index2word']
         src_tokenizer.n_words = vocab_data['src_n_words']
 
         tgt_tokenizer = WordTokenizer()
-        tgt_tokenizer.word2idx = vocab_data['tgt_word2idx']
+        tgt_tokenizer.word2idx = tgt_word2idx
         tgt_tokenizer.idx2word = vocab_data['tgt_index2word']
         tgt_tokenizer.n_words = vocab_data['tgt_n_words']
 
@@ -349,7 +354,9 @@ def main():
     state_dict = torch.load(nmt_path, map_location=device)
     # Filter out QE-specific weights if present
     state_dict = {k: v for k, v in state_dict.items()
-                  if not k.startswith('classifier') and not k.startswith('uncertainty')}
+                  if not k.startswith('classifier')
+                  and not k.startswith('qe_classifier')
+                  and not k.startswith('uncertainty')}
     dual_model.load_state_dict(state_dict, strict=False)
     dual_model.freeze_translation_models()
     print("NMT model loaded!")
@@ -391,6 +398,8 @@ def main():
 
     # Save combined model (NMT + QE classifier)
     save_dict = dual_model.state_dict()
+    # Save under both prefixes for compatibility with older and newer loaders.
+    save_dict.update({f'qe_classifier.{k}': v for k, v in classifier.state_dict().items()})
     save_dict.update({f'classifier.{k}': v for k, v in classifier.state_dict().items()})
     torch.save(save_dict, output_path)
 

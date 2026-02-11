@@ -219,15 +219,29 @@ class QEDemo:
             new_key = k.replace('forward_model.', 'zh2en.').replace('backward_model.', 'en2zh.')
             mapped_state[new_key] = v
 
-        # Separate NMT and classifier weights
+        # Separate NMT and classifier weights.
+        # Support both checkpoint prefixes for classifier weights.
         nmt_state = {k: v for k, v in mapped_state.items()
-                     if not k.startswith('qe_classifier.')}
+                     if not k.startswith(('qe_classifier.', 'classifier.',
+                                          'uncertainty_estimator.', 'decoder_hidden_proj.'))}
+
         cls_state = {k.replace('qe_classifier.', ''): v for k, v in mapped_state.items()
                      if k.startswith('qe_classifier.')}
+        if not cls_state:
+            cls_state = {k.replace('classifier.', ''): v for k, v in mapped_state.items()
+                         if k.startswith('classifier.')}
+
+        if not cls_state:
+            key_prefixes = sorted({k.split('.', 1)[0] for k in mapped_state.keys()})
+            raise ValueError(
+                f"Checkpoint '{model_path}' has no QE head weights "
+                "(expected 'qe_classifier.*' or 'classifier.*'). "
+                f"Found prefixes: {key_prefixes}. "
+                "Use an attention-QE checkpoint such as '*_attn75.pth'."
+            )
 
         self.dual_model.load_state_dict(nmt_state, strict=False)
-        if cls_state:
-            self.classifier.load_state_dict(cls_state, strict=False)
+        self.classifier.load_state_dict(cls_state, strict=True)
 
         self.dual_model.eval()
         self.classifier.eval()

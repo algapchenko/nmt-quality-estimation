@@ -81,27 +81,46 @@ Features computed for context window [t-1, t, t+1]: 25 × 3 = **75 dimensions**
 
 ## Results
 
-### ZH-EN (Chinese → English)
+### Evaluation Setup
 
-| Model | Features | ROC-AUC | F1 (BAD) | Precision | Recall |
-|-------|----------|---------|----------|-----------|--------|
-| Entropy-only | 1 | 0.716 | 0.493 | 0.415 | 0.607 |
-| **Attention-only** | 75 | **0.772** | **0.543** | 0.456 | 0.671 |
-| Attention + Entropy | 76 | **0.805** | **0.575** | 0.502 | 0.673 |
+- Sentence-level split: 70% train / 15% validation / 15% test
+- Best epoch selected by validation ROC-AUC
+- Classification threshold selected by validation F1(BAD)
+- Final numbers reported on held-out test only
 
-### FR-EN (French → English)
+### Held-Out Test Metrics
 
-| Model | Features | ROC-AUC | F1 (BAD) | Precision | Recall |
-|-------|----------|---------|----------|-----------|--------|
-| Attention-only | 75 | 0.803 | 0.462 | 0.391 | 0.563 |
-| **Entropy-only** | 1 | **0.811** | **0.481** | 0.405 | 0.592 |
-| Attention + Entropy | 76 | **0.862** | **0.541** | 0.498 | 0.593 |
+| Features | ZH-EN ROC-AUC | ZH-EN PR-AUC | ZH-EN F1(BAD) | FR-EN ROC-AUC | FR-EN PR-AUC | FR-EN F1(BAD) |
+|----------|---------------|--------------|---------------|---------------|--------------|---------------|
+| Entropy-only (1) | 0.6627 | 0.3799 | 0.4408 | 0.7974 | 0.4560 | 0.4699 |
+| Attention-only (75) | 0.7305 | 0.4864 | 0.4884 | 0.7962 | 0.4408 | 0.4574 |
+| Attention + Entropy (76) | **0.7495** | **0.5058** | **0.5052** | **0.8495** | **0.5462** | **0.5302** |
+
+### Reproducible Ablation
+
+```bash
+# FR-EN
+python experiments/ablation.py \
+  --lang fr-en \
+  --annotations data_download/fr_en/qe_annotations.json \
+  --nmt-model checkpoints/fr_en/qe_model_attn75.pth \
+  --output experiments/ablation_results_fr_en.json \
+  --seed 42
+
+# ZH-EN
+python experiments/ablation.py \
+  --lang zh-en \
+  --annotations data_download/zh_en/qe_annotations.json \
+  --nmt-model checkpoints/zh_en/qe_model_attn75.pth \
+  --output experiments/ablation_results_zh_en.json \
+  --seed 42
+```
 
 ### Key Findings
 
-1. **Language pair matters**: ZH-EN benefits more from attention (+7.8% AUC), FR-EN slightly favors entropy
-2. **Complementary signals**: Combined features improve both pairs (+4-7% over best single type)
-3. **Interpretation**: Attention captures alignment errors (word order), entropy captures uncertainty (rare words)
+1. Combined features are strongest on both language pairs
+2. Attention features remain especially valuable for ZH-EN
+3. Entropy and attention provide complementary signals on FR-EN
 
 ## Project Structure
 

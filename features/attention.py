@@ -66,73 +66,105 @@ class AttentionFeatureExtractor:
         tgt_tokens: torch.Tensor,
         eps: float = 1e-9
     ) -> torch.Tensor:
-        """
-        Extract all attention-based features.
-
-        Args:
-            fwd_attention: Forward attention [batch, tgt_len-1, src_len]
-            bwd_attention: Backward attention [batch, src_len-1, tgt_len]
-            src_tokens: Source token IDs [batch, src_len]
-            tgt_tokens: Target token IDs [batch, tgt_len]
-            eps: Small constant for numerical stability
-
-        Returns:
-            features: [batch, tgt_len, 75] attention features with context
-        """
-        device = fwd_attention.device
+        """Extract 75 attention features using legacy (v2/v3) formulation."""
         batch_size = src_tokens.size(0)
         tgt_len = tgt_tokens.size(1)
         src_len = src_tokens.size(1)
+        device = src_tokens.device
 
-        # Align attention matrices to full target length
-        # fwd_attention is [B, T-1, S] (predicts position 1 to T-1)
-        # We need [B, T, S] where position 0 (SOS) has no attention
+        # Sink features are computed on raw cross-attention tensors before
+        # alignment, matching the original training/inference implementation.
+        sink_features = self._extract_sink_features(
+            fwd_attention, bwd_attention, src_tokens, tgt_tokens, eps
+        )
+
+        # Build full alignment matrices [B, T, S]
         fwd_aligned = torch.zeros(batch_size, tgt_len, src_len, device=device)
-        if tgt_len > 1:
-            fwd_aligned[:, 1:tgt_len, :] = fwd_attention[:, :tgt_len-1, :]
-
         bwd_aligned = torch.zeros(batch_size, tgt_len, src_len, device=device)
+
+        if tgt_len > 1:
+            fwd_aligned[:, 1:tgt_len, :] = fwd_attention
         if src_len > 1:
-            # Transpose backward attention to [B, T, S]
-            bwd_aligned[:, :, 1:src_len] = bwd_attention[:, :src_len-1, :].transpose(1, 2)
+            bwd_aligned[:, :, 1:src_len] = bwd_attention.transpose(1, 2)
 
-        # Create content masks (exclude special tokens)
-        src_content_mask = self._get_content_mask(src_tokens)
-        tgt_content_mask = self._get_content_mask(tgt_tokens)
-
-        # Combined mask for attention
+        # Mask out special tokens and normalize over content tokens only.
+        src_content_mask = (
+            (src_tokens != self.pad_token)
+            & (src_tokens != self.sos_token)
+            & (src_tokens != self.eos_token)
+        )
+        tgt_content_mask = (
+            (tgt_tokens != self.pad_token)
+            & (tgt_tokens != self.sos_token)
+            & (tgt_tokens != self.eos_token)
+        )
         attention_mask = tgt_content_mask.unsqueeze(2) * src_content_mask.unsqueeze(1)
 
-        # Normalize attention over content tokens only
         fwd_masked = fwd_aligned * attention_mask
         bwd_masked = bwd_aligned * attention_mask
 
-        fwd_norm = fwd_masked / (fwd_masked.sum(dim=2, keepdim=True) + eps)
-        bwd_norm = bwd_masked / (bwd_masked.sum(dim=2, keepdim=True) + eps)
+        fwd_sums = fwd_masked.sum(dim=2, keepdim=True) + eps
+        bwd_sums = bwd_masked.sum(dim=2, keepdim=True) + eps
+        fwd_norm = fwd_masked / fwd_sums
+        bwd_norm = bwd_masked / bwd_sums
 
-        # Extract feature groups
-        alignment_features = self._extract_alignment_features(
-            fwd_norm, bwd_norm, tgt_content_mask, eps
+        # Reciprocity features (2)
+        self_cycle = (fwd_norm * bwd_norm).sum(dim=2)
+        hard_recip = torch.zeros(batch_size, tgt_len, device=device)
+        for b in range(batch_size):
+            for t in range(tgt_len):
+                if not tgt_content_mask[b, t]:
+                    continue
+                fwd_row = fwd_norm[b, t, :]
+                if fwd_row.sum() < eps:
+                    continue
+                best_src = fwd_row.argmax().item()
+                bwd_col = bwd_norm[b, :, best_src]
+                if bwd_col.sum() < eps:
+                    continue
+                if bwd_col.argmax().item() == t:
+                    hard_recip[b, t] = 1.0
+
+        # Alignment features (12)
+        alignment_features = torch.zeros(batch_size, tgt_len, 12, device=device)
+        for b in range(batch_size):
+            for t in range(tgt_len):
+                fwd_scores = fwd_norm[b, t, :]
+                if fwd_scores.sum() <= 0:
+                    continue
+
+                top_k_actual = min(3, (fwd_scores > 0).sum().item())
+                if top_k_actual <= 0:
+                    continue
+
+                top_fwd_scores, top_src_indices = torch.topk(fwd_scores, top_k_actual)
+                alignment_features[b, t, :top_k_actual] = top_fwd_scores
+
+                for i, src_idx in enumerate(top_src_indices):
+                    if src_idx >= src_len:
+                        continue
+                    if src_idx < bwd_norm.shape[2]:
+                        src_to_tgt_scores = bwd_norm[b, :, src_idx]
+                    else:
+                        src_to_tgt_scores = torch.zeros(tgt_len, device=device)
+                    if src_to_tgt_scores.sum() <= 0:
+                        continue
+                    top_bwd_scores, _ = torch.topk(src_to_tgt_scores, min(3, tgt_len))
+                    start_idx = 3 + i * 3
+                    alignment_features[b, t, start_idx:start_idx + len(top_bwd_scores)] = top_bwd_scores[:3]
+
+        # [12 alignment + 2 reciprocity + 11 sink] = 25 dims
+        base_features = torch.cat(
+            [
+                alignment_features,
+                self_cycle.unsqueeze(-1),
+                hard_recip.unsqueeze(-1),
+                sink_features,
+            ],
+            dim=-1,
         )
-        reciprocity_features = self._extract_reciprocity_features(
-            fwd_norm, bwd_norm, tgt_content_mask, eps
-        )
-        sink_features = self._extract_sink_features(
-            fwd_aligned, bwd_aligned, src_tokens, tgt_tokens,
-            src_content_mask, tgt_content_mask, eps
-        )
 
-        # Combine base features: [B, T, 25]
-        base_features = torch.cat([
-            alignment_features,      # 12 dims
-            reciprocity_features,    # 2 dims
-            sink_features            # 11 dims
-        ], dim=-1)
-
-        # Apply context window: [B, T, 75]
-        context_features = self._add_context_window(base_features)
-
-        return context_features
+        return self._add_context_window(base_features)
 
     def _get_content_mask(self, tokens: torch.Tensor) -> torch.Tensor:
         """Create mask for content tokens (excluding special tokens)."""
@@ -239,89 +271,98 @@ class AttentionFeatureExtractor:
 
     def _extract_sink_features(
         self,
-        fwd_aligned: torch.Tensor,
-        bwd_aligned: torch.Tensor,
+        fwd_attention: torch.Tensor,
+        bwd_attention: torch.Tensor,
         src_tokens: torch.Tensor,
         tgt_tokens: torch.Tensor,
-        src_content_mask: torch.Tensor,
-        tgt_content_mask: torch.Tensor,
         eps: float
     ) -> torch.Tensor:
-        """
-        Extract attention sink and entropy features.
+        """Extract 11 sink/entropy features with legacy formulas."""
+        batch_size, tgt_dec_len, src_len = fwd_attention.shape
+        _, src_dec_len, tgt_len = bwd_attention.shape
+        tgt_full_len = tgt_tokens.shape[1]
+        device = src_tokens.device
 
-        Attention "sinks" are special tokens (SOS, EOS, PAD) that often
-        absorb attention when the model is uncertain. High attention to
-        sinks correlates with translation errors.
+        # Rebuild full forward/backward attention matrices as in legacy code.
+        fwd_full = torch.zeros(batch_size, tgt_full_len, src_len, device=device)
+        if tgt_dec_len > 0:
+            actual_t = min(tgt_dec_len, tgt_full_len - 1)
+            fwd_full[:, 1:1 + actual_t, :] = fwd_attention[:, :actual_t, :]
 
-        Features:
-        - Total sink attention (fwd)
-        - Attention to SOS, EOS, PAD separately
-        - Backward sink at aligned position
-        - Asymmetry between fwd/bwd sink
-        - Attention entropy (full and content-only)
-        - Entropy increase from content to full
-        - Max content attention
-        - Concentration ratio (top-1 / top-3)
-        """
-        device = fwd_aligned.device
-        batch_size, tgt_len, src_len = fwd_aligned.shape
+        bwd_full = torch.zeros(batch_size, src_len, tgt_len, device=device)
+        if src_dec_len > 0:
+            actual_s = min(src_dec_len, src_len - 1)
+            bwd_full[:, 1:1 + actual_s, :] = bwd_attention[:, :actual_s, :]
 
-        # Initialize sink features: 11 dimensions
-        sink_features = torch.zeros(batch_size, tgt_len, 11, device=device)
+        src_is_sos = (src_tokens == self.sos_token).float()
+        src_is_eos = (src_tokens == self.eos_token).float()
+        src_is_pad = (src_tokens == self.pad_token).float()
+        src_is_special = src_is_sos + src_is_eos + src_is_pad
+        src_is_content = 1.0 - src_is_special
 
-        # Create special token masks
-        src_sos_mask = (src_tokens == self.sos_token).float()
-        src_eos_mask = (src_tokens == self.eos_token).float()
-        src_pad_mask = (src_tokens == self.pad_token).float()
+        tgt_is_sos = (tgt_tokens == self.sos_token).float()
+        tgt_is_eos = (tgt_tokens == self.eos_token).float()
+        tgt_is_pad = (tgt_tokens == self.pad_token).float()
+        tgt_is_special = tgt_is_sos + tgt_is_eos + tgt_is_pad
+        tgt_is_content = 1.0 - tgt_is_special
 
+        # Base sink features (6)
+        fwd_sink_sos = (fwd_full * src_is_sos.unsqueeze(1)).sum(dim=2)
+        fwd_sink_eos = (fwd_full * src_is_eos.unsqueeze(1)).sum(dim=2)
+        fwd_sink_pad = (fwd_full * src_is_pad.unsqueeze(1)).sum(dim=2)
+        fwd_sink_total = fwd_sink_sos + fwd_sink_eos + fwd_sink_pad
+
+        # Legacy best alignment uses content-masked forward attention.
+        fwd_content = fwd_full * src_is_content.unsqueeze(1)
+        best_src_idx = fwd_content.argmax(dim=2)
+
+        bwd_sink_at_align = torch.zeros(batch_size, tgt_full_len, device=device)
         for b in range(batch_size):
-            for t in range(tgt_len):
-                fwd_row = fwd_aligned[b, t, :]
+            for t in range(tgt_full_len):
+                s_star = best_src_idx[b, t].item()
+                if s_star < src_len:
+                    bwd_from_s = bwd_full[b, s_star, :]
+                    bwd_sink_at_align[b, t] = (bwd_from_s * tgt_is_special[b, :tgt_len]).sum()
 
-                # Attention to special tokens
-                sink_total = (fwd_row * (1 - src_content_mask[b].float())).sum()
-                sink_sos = (fwd_row * src_sos_mask[b]).sum()
-                sink_eos = (fwd_row * src_eos_mask[b]).sum()
-                sink_pad = (fwd_row * src_pad_mask[b]).sum()
+        sink_asymmetry = torch.abs(fwd_sink_total - bwd_sink_at_align)
 
-                sink_features[b, t, 0] = sink_total
-                sink_features[b, t, 1] = sink_sos
-                sink_features[b, t, 2] = sink_eos
-                sink_features[b, t, 3] = sink_pad
+        # Extended features (5) - keep legacy entropy/concentration formulas.
+        fwd_safe = fwd_full.clamp(min=eps)
+        fwd_entropy_full = -(fwd_full * torch.log(fwd_safe)).sum(dim=2)
 
-                # Backward sink at best alignment
-                if fwd_row.sum() > eps:
-                    best_src = fwd_row.argmax().item()
-                    if best_src < bwd_aligned.shape[2]:
-                        bwd_col = bwd_aligned[b, :, best_src]
-                        tgt_non_content = (1 - tgt_content_mask[b].float())
-                        sink_features[b, t, 4] = (bwd_col * tgt_non_content).sum()
+        fwd_content_sum = fwd_content.sum(dim=2, keepdim=True).clamp(min=eps)
+        fwd_content_norm = fwd_content / fwd_content_sum
+        fwd_content_safe = fwd_content_norm.clamp(min=eps)
+        fwd_entropy_content = -(
+            fwd_content_norm
+            * torch.log(fwd_content_safe)
+            * src_is_content.unsqueeze(1)
+        ).sum(dim=2)
 
-                # Asymmetry
-                sink_features[b, t, 5] = abs(sink_features[b, t, 0] - sink_features[b, t, 4])
+        entropy_increase = (fwd_entropy_full - fwd_entropy_content).clamp(min=0)
+        fwd_max_content = (fwd_full * src_is_content.unsqueeze(1)).max(dim=2)[0]
+        total_content_attn = fwd_content_sum.squeeze(2)
+        concentration_ratio = fwd_max_content / total_content_attn.clamp(min=eps)
 
-                # Attention entropy
-                full_entropy = self._compute_entropy(fwd_row, eps)
-                content_attn = fwd_row * src_content_mask[b].float()
-                content_entropy = self._compute_entropy(content_attn, eps)
+        sink_features = torch.stack(
+            [
+                fwd_sink_total,
+                fwd_sink_sos,
+                fwd_sink_eos,
+                fwd_sink_pad,
+                bwd_sink_at_align,
+                sink_asymmetry,
+                fwd_entropy_full,
+                fwd_entropy_content,
+                entropy_increase,
+                fwd_max_content,
+                concentration_ratio,
+            ],
+            dim=-1,
+        )
 
-                sink_features[b, t, 6] = full_entropy
-                sink_features[b, t, 7] = content_entropy
-                sink_features[b, t, 8] = full_entropy - content_entropy  # Entropy increase
-
-                # Concentration metrics
-                content_values = fwd_row[src_content_mask[b]]
-                if len(content_values) > 0 and content_values.sum() > eps:
-                    sink_features[b, t, 9] = content_values.max()  # Max content attention
-
-                    if len(content_values) >= 3:
-                        top3, _ = torch.topk(content_values, 3)
-                        sink_features[b, t, 10] = top3[0] / (top3.sum() + eps)  # Concentration
-                    else:
-                        sink_features[b, t, 10] = 1.0
-
-        return sink_features
+        # Legacy behavior: special target tokens always get zero sink features.
+        return sink_features * tgt_is_content.unsqueeze(2)
 
     def _compute_entropy(self, distribution: torch.Tensor, eps: float) -> torch.Tensor:
         """Compute raw (non-normalized) entropy of attention distribution.
